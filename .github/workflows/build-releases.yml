@@ -1,0 +1,256 @@
+name: Build Cross-Platform Releases (Windows .exe & Linux .deb)
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows (.exe Installer & Portable)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Download Windows yt-dlp.exe & static FFmpeg/FFprobe (Video/Audio Merger)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path "bin"
+          Invoke-WebRequest -Uri "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" -OutFile "bin/yt-dlp.exe"
+
+          # Download static ffmpeg and ffprobe for Windows
+          Write-Host "Downloading static FFmpeg & FFprobe for Windows..."
+          Invoke-WebRequest -Uri "https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip" -OutFile "ffmpeg.zip"
+          Expand-Archive -Path "ffmpeg.zip" -DestinationPath "ffmpeg-temp" -Force
+          $ff = Get-ChildItem -Path "ffmpeg-temp" -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
+          $fp = Get-ChildItem -Path "ffmpeg-temp" -Recurse -Filter "ffprobe.exe" | Select-Object -First 1
+          if (-not $ff -or -not $fp) {
+            throw "Failed to extract ffmpeg.exe or ffprobe.exe from archive!"
+          }
+          Copy-Item $ff.FullName "bin/ffmpeg.exe" -Force
+          Copy-Item $fp.FullName "bin/ffprobe.exe" -Force
+          Remove-Item -Recurse -Force "ffmpeg-temp"
+          Remove-Item -Force "ffmpeg.zip"
+
+          # Download static Deno JS runtime for 100% YouTube JS challenge solving
+          Write-Host "Downloading Deno JS runtime for Windows..."
+          Invoke-WebRequest -Uri "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip" -OutFile "deno.zip"
+          Expand-Archive -Path "deno.zip" -DestinationPath "deno-temp" -Force
+          $dn = Get-ChildItem -Path "deno-temp" -Recurse -Filter "deno.exe" | Select-Object -First 1
+          if (-not $dn) {
+            throw "Failed to extract deno.exe from archive!"
+          }
+          Copy-Item $dn.FullName "bin/deno.exe" -Force
+          Remove-Item -Recurse -Force "deno-temp"
+          Remove-Item -Force "deno.zip"
+
+          # Strictly verify all Windows helper binaries exist and execute cleanly
+          Write-Host "Verifying bundled Windows binaries..."
+          Get-Item "bin/yt-dlp.exe", "bin/ffmpeg.exe", "bin/ffprobe.exe", "bin/deno.exe" | Format-Table Name, Length
+          & "./bin/yt-dlp.exe" --version
+          & "./bin/deno.exe" --version | Select-Object -First 1
+          & "./bin/ffmpeg.exe" -version | Select-Object -First 2
+          & "./bin/ffprobe.exe" -version | Select-Object -First 2
+
+      - name: Build SIDM Core (Windows x64)
+        run: |
+          cd sidm-core
+          cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Run Windows Audio+Video Merge & FFprobe Integration Tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          # Ensure our bundled Windows ffmpeg.exe & ffprobe.exe are on Path and beside repo bin/
+          $env:Path = "$PWD\bin;$env:Path"
+          cd sidm-core
+          cargo test --target x86_64-pc-windows-msvc -- --nocapture
+
+      - name: Prepare Binary for Inno Setup
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "sidm-core/target/release"
+          Copy-Item "sidm-core/target/x86_64-pc-windows-msvc/release/sidm-core.exe" "sidm-core/target/release/sidm-core.exe"
+
+      - name: Compile Inno Setup Installer (.exe)
+        uses: Minionguyjpro/Inno-Setup-Action@v1.2.2
+        with:
+          path: installer/sidm_setup.iss
+
+      - name: Create Portable Zip Package & Verify Windows Artifacts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path "dist"
+          $portableDir = "dist/SIDM_v1.1.10_Portable"
+          New-Item -ItemType Directory -Force -Path $portableDir
+          New-Item -ItemType Directory -Force -Path "$portableDir/bin"
+          Copy-Item "sidm-core/target/release/sidm-core.exe" "$portableDir/sidm-core.exe"
+          Copy-Item "bin/yt-dlp.exe" "$portableDir/bin/yt-dlp.exe"
+          Copy-Item "bin/yt-dlp.exe" "$portableDir/yt-dlp.exe"
+          Copy-Item "bin/ffmpeg.exe" "$portableDir/bin/ffmpeg.exe"
+          Copy-Item "bin/ffmpeg.exe" "$portableDir/ffmpeg.exe"
+          Copy-Item "bin/ffprobe.exe" "$portableDir/bin/ffprobe.exe"
+          Copy-Item "bin/ffprobe.exe" "$portableDir/ffprobe.exe"
+          Copy-Item "bin/deno.exe" "$portableDir/bin/deno.exe"
+          Copy-Item "bin/deno.exe" "$portableDir/deno.exe"
+          Copy-Item "start_sidm.bat" "$portableDir/start_sidm.bat"
+          Copy-Item "start_sidm.ps1" "$portableDir/start_sidm.ps1"
+          Copy-Item "start_sidm_silent.vbs" "$portableDir/start_sidm_silent.vbs"
+          Copy-Item -Recurse "sidm-extension" "$portableDir/sidm-extension"
+          Copy-Item -Recurse "installer" "$portableDir/installer"
+          Compress-Archive -Path "$portableDir/*" -DestinationPath "dist/SIDM_v1.1.10_Portable_Windows_x64.zip" -Force
+
+          # Assert installer size proves FFmpeg + FFprobe + yt-dlp are bundled (> 50 MB)
+          $setupInfo = Get-Item "dist/SIDM_v1.1.10_Setup.exe"
+          Write-Host "Setup.exe size: $([math]::Round($setupInfo.Length / 1MB, 2)) MB"
+          if ($setupInfo.Length -lt 50MB) {
+            throw "SIDM_v1.1.10_Setup.exe is suspiciously small — FFmpeg may be missing!"
+          }
+
+      - name: Upload Windows Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-assets
+          path: |
+            dist/SIDM_v1.1.10_Setup.exe
+            dist/SIDM_v1.1.10_Portable_Windows_x64.zip
+
+  build-linux:
+    name: Build Linux (.deb Package & Tarball)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Install FFmpeg for Testing
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Download Linux yt-dlp & Deno JS Runtime
+        run: |
+          mkdir -p bin
+          curl -L https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o bin/yt-dlp
+          chmod +x bin/yt-dlp
+          ./bin/yt-dlp --version
+          curl -L https://github.com/denoland/deno/releases/latest/download/deno-x86_64-unknown-linux-gnu.zip -o deno.zip
+          unzip -oq deno.zip -d bin
+          chmod +x bin/deno
+          rm -f deno.zip
+          ./bin/deno --version | head -n 1
+
+      - name: Build & Test SIDM Core (Linux x64)
+        run: |
+          cd sidm-core
+          cargo test -- --nocapture
+          cargo build --release
+
+      - name: Build Debian/Ubuntu Package (.deb)
+        run: |
+          chmod +x installer/build_deb.sh
+          ./installer/build_deb.sh
+
+      - name: Create Linux Tarball Package (.tar.gz) & Extension Zip
+        run: |
+          mkdir -p dist/sidm_1.1.10_linux_x64
+          cp sidm-core/target/release/sidm-core dist/sidm_1.1.10_linux_x64/
+          cp bin/yt-dlp dist/sidm_1.1.10_linux_x64/
+          cp bin/deno dist/sidm_1.1.10_linux_x64/
+          cp start_sidm.sh dist/sidm_1.1.10_linux_x64/
+          cp -r sidm-extension dist/sidm_1.1.10_linux_x64/
+          tar -czf dist/sidm_1.1.10_linux_x64.tar.gz -C dist sidm_1.1.10_linux_x64
+          (cd sidm-extension && zip -r ../dist/sidm-extension-v1.1.10.zip ./*)
+
+      - name: Upload Linux Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-assets
+          path: |
+            dist/sidm_1.1.10_amd64.deb
+            dist/sidm_1.1.10_linux_x64.tar.gz
+            dist/sidm-extension-v1.1.10.zip
+
+  publish-release:
+    name: Publish Multi-Platform GitHub Release
+    needs: [build-windows, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Download Windows Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-assets
+          path: dist-release
+
+      - name: Download Linux Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-assets
+          path: dist-release
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        if: github.ref == 'refs/heads/main'
+        with:
+          tag_name: v1.1.10
+          name: "⚡ SIDM v1.1.10 — Fixed Windows Mid-Download Crashes & Audio+Video Reliability"
+          body: |
+            ## ⚡ SIDM - Smart Internet Download Manager (v1.1.10)
+
+            ### 🛠️ Critical Windows Stability & Audio+Video Fixes
+            - **Fixed Windows `[Errno 2] No such file or directory: '...part-FragNNN'` Mid-Download Crash**:
+              - Moved temporary download workspace out of `Documents\SIDM\Videos` (where OneDrive & Windows Defender Controlled Folder Access lock rapid `.part-Frag` fragment files) into short OS `%TEMP%\sidm_<8chars>\`.
+              - Replaced long/Unicode `%(title)` temp paths with fixed 5-char pure-ASCII `media.%(ext)s` during download & merge — eliminating Windows 260-char `MAX_PATH` limits and blank/space/Unicode `.part-Frag` errors forever.
+              - Extracts the exact UTF-8 title cleanly from `media.info.json` (zero extra network requests) and applies it only to the final single `.mp4`.
+            - **3-Stage Automatic Mid-Download Resume & Recovery**:
+              - **Stage 1**: Balanced `-N 4 --continue` with 15 retries, exponential backoff, 30s socket timeout, and `--file-access-retries 15` (handles Windows antivirus locks cleanly).
+              - **Stage 2**: Automatically resumes mid-download drops sequentially (`-N 1 --continue`) from the exact fragment with zero thread contention.
+              - **Stage 3**: Automatic clean `--no-part` direct fallback if any fragment file was corrupted.
+            - **Zero Missing Video / Zero Missing Audio Guarantee**:
+              - If only video or only audio completed, automatically recovers the missing track and merges with `ffmpeg.exe` + verifies BOTH streams via `ffprobe.exe`.
+              - Strictly refuses to save silent video-only or audio-only half-downloads as completed videos.
+              - Atomic staging move when transferring from `%TEMP%` across drives (e.g. `C:` → `D:`).
+            - **Bundled Deno JS Runtime (`deno.exe`)**:
+              - Solves YouTube 2026 JS n-challenges natively with zero warnings, preventing HTTP 403 throttling, missing 1080p/4K streams, and random `exit code: 1` failures.
+            - **Fixed Windows PC Restart "Engine Offline" Issue (Never Need to Reinstall!)**:
+              - Compiled `sidm-core.exe` as a native silent Windows background subsystem binary (zero console window flash on boot).
+              - Added **triple-redundant Windows auto-start**: Registry `HKCU\...\Run` (plus self-healing on launch) + Windows Startup folder (`shell:startup\SIDM.lnk`) + Windows Task Scheduler `ONLOGON` task (`SIDM Core Engine`).
+              - Added version-aware single-instance protection & 30-second boot-time port-bind retry so SIDM reliably stays online after every Windows restart.
+              - Clicking the Desktop / Start Menu SIDM icon starts the engine (if needed) and opens the Web Dashboard immediately.
+            - **UI Fix**: Fixed overlapping `"Error"` text on the live on-screen download card.
+            - **Verified on Real Windows CI**: Automated Windows `cargo test` suite verifies all 7 real `ffmpeg.exe` + `ffprobe.exe` merge, title extraction, remux, collision, and strict rejection scenarios before publishing.
+
+            ---
+
+            ### 📥 Downloads:
+
+            #### 🪟 Windows (Windows 10 / 11):
+            - **`SIDM_v1.1.10_Setup.exe`** — **Recommended for Windows users**. Single-click installer with automatic browser integration and bundled static FFmpeg & FFprobe.
+            - **`SIDM_v1.1.10_Portable_Windows_x64.zip`** — Standalone portable archive (no installation required).
+
+            #### 🐧 Linux (Zorin OS / Ubuntu / Debian / Linux Mint):
+            - **`sidm_1.1.10_amd64.deb`** — **Recommended for Zorin OS / Debian / Ubuntu users**. Double-click or `sudo dpkg -i sidm_1.1.10_amd64.deb`.
+            - **`sidm_1.1.10_linux_x64.tar.gz`** — Standalone Linux x64 portable archive.
+            - **`sidm-extension-v1.1.10.zip`** — Standalone extension package for Chrome, Edge, and Brave.
+          draft: false
+          prerelease: false
+          files: |
+            dist-release/*
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
