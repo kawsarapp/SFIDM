@@ -1,0 +1,229 @@
+name: Build Cross-Platform Releases (Windows .exe & Linux .deb)
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows (.exe Installer & Portable)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Download Windows yt-dlp.exe & static FFmpeg/FFprobe (Video/Audio Merger)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path "bin"
+          Invoke-WebRequest -Uri "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" -OutFile "bin/yt-dlp.exe"
+
+          # Download static ffmpeg and ffprobe for Windows
+          Write-Host "Downloading static FFmpeg & FFprobe for Windows..."
+          Invoke-WebRequest -Uri "https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip" -OutFile "ffmpeg.zip"
+          Expand-Archive -Path "ffmpeg.zip" -DestinationPath "ffmpeg-temp" -Force
+          $ff = Get-ChildItem -Path "ffmpeg-temp" -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
+          $fp = Get-ChildItem -Path "ffmpeg-temp" -Recurse -Filter "ffprobe.exe" | Select-Object -First 1
+          if (-not $ff -or -not $fp) {
+            throw "Failed to extract ffmpeg.exe or ffprobe.exe from archive!"
+          }
+          Copy-Item $ff.FullName "bin/ffmpeg.exe" -Force
+          Copy-Item $fp.FullName "bin/ffprobe.exe" -Force
+          Remove-Item -Recurse -Force "ffmpeg-temp"
+          Remove-Item -Force "ffmpeg.zip"
+
+          # Strictly verify all Windows helper binaries exist and execute cleanly
+          Write-Host "Verifying bundled Windows binaries..."
+          Get-Item "bin/yt-dlp.exe", "bin/ffmpeg.exe", "bin/ffprobe.exe" | Format-Table Name, Length
+          & "./bin/yt-dlp.exe" --version
+          & "./bin/ffmpeg.exe" -version | Select-Object -First 2
+          & "./bin/ffprobe.exe" -version | Select-Object -First 2
+
+      - name: Build SIDM Core (Windows x64)
+        run: |
+          cd sidm-core
+          cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Run Windows Audio+Video Merge & FFprobe Integration Tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          # Ensure our bundled Windows ffmpeg.exe & ffprobe.exe are on Path and beside repo bin/
+          $env:Path = "$PWD\bin;$env:Path"
+          cd sidm-core
+          cargo test --target x86_64-pc-windows-msvc -- --nocapture
+
+      - name: Prepare Binary for Inno Setup
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "sidm-core/target/release"
+          Copy-Item "sidm-core/target/x86_64-pc-windows-msvc/release/sidm-core.exe" "sidm-core/target/release/sidm-core.exe"
+
+      - name: Compile Inno Setup Installer (.exe)
+        uses: Minionguyjpro/Inno-Setup-Action@v1.2.2
+        with:
+          path: installer/sidm_setup.iss
+
+      - name: Create Portable Zip Package & Verify Windows Artifacts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path "dist"
+          $portableDir = "dist/SIDM_v1.1.9_Portable"
+          New-Item -ItemType Directory -Force -Path $portableDir
+          New-Item -ItemType Directory -Force -Path "$portableDir/bin"
+          Copy-Item "sidm-core/target/release/sidm-core.exe" "$portableDir/sidm-core.exe"
+          Copy-Item "bin/yt-dlp.exe" "$portableDir/bin/yt-dlp.exe"
+          Copy-Item "bin/yt-dlp.exe" "$portableDir/yt-dlp.exe"
+          Copy-Item "bin/ffmpeg.exe" "$portableDir/bin/ffmpeg.exe"
+          Copy-Item "bin/ffmpeg.exe" "$portableDir/ffmpeg.exe"
+          Copy-Item "bin/ffprobe.exe" "$portableDir/bin/ffprobe.exe"
+          Copy-Item "bin/ffprobe.exe" "$portableDir/ffprobe.exe"
+          Copy-Item "start_sidm.bat" "$portableDir/start_sidm.bat"
+          Copy-Item "start_sidm.ps1" "$portableDir/start_sidm.ps1"
+          Copy-Item "start_sidm_silent.vbs" "$portableDir/start_sidm_silent.vbs"
+          Copy-Item -Recurse "sidm-extension" "$portableDir/sidm-extension"
+          Copy-Item -Recurse "installer" "$portableDir/installer"
+          Compress-Archive -Path "$portableDir/*" -DestinationPath "dist/SIDM_v1.1.9_Portable_Windows_x64.zip" -Force
+
+          # Assert installer size proves FFmpeg + FFprobe + yt-dlp are bundled (> 50 MB)
+          $setupInfo = Get-Item "dist/SIDM_v1.1.9_Setup.exe"
+          Write-Host "Setup.exe size: $([math]::Round($setupInfo.Length / 1MB, 2)) MB"
+          if ($setupInfo.Length -lt 50MB) {
+            throw "SIDM_v1.1.9_Setup.exe is suspiciously small — FFmpeg may be missing!"
+          }
+
+      - name: Upload Windows Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-assets
+          path: |
+            dist/SIDM_v1.1.9_Setup.exe
+            dist/SIDM_v1.1.9_Portable_Windows_x64.zip
+
+  build-linux:
+    name: Build Linux (.deb Package & Tarball)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Install FFmpeg for Testing
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Download Linux yt-dlp
+        run: |
+          mkdir -p bin
+          curl -L https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o bin/yt-dlp
+          chmod +x bin/yt-dlp
+          ./bin/yt-dlp --version
+
+      - name: Build & Test SIDM Core (Linux x64)
+        run: |
+          cd sidm-core
+          cargo test -- --nocapture
+          cargo build --release
+
+      - name: Build Debian/Ubuntu Package (.deb)
+        run: |
+          chmod +x installer/build_deb.sh
+          ./installer/build_deb.sh
+
+      - name: Create Linux Tarball Package (.tar.gz) & Extension Zip
+        run: |
+          mkdir -p dist/sidm_1.1.9_linux_x64
+          cp sidm-core/target/release/sidm-core dist/sidm_1.1.9_linux_x64/
+          cp bin/yt-dlp dist/sidm_1.1.9_linux_x64/
+          cp start_sidm.sh dist/sidm_1.1.9_linux_x64/
+          cp -r sidm-extension dist/sidm_1.1.9_linux_x64/
+          tar -czf dist/sidm_1.1.9_linux_x64.tar.gz -C dist sidm_1.1.9_linux_x64
+          (cd sidm-extension && zip -r ../dist/sidm-extension-v1.1.9.zip ./*)
+
+      - name: Upload Linux Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-assets
+          path: |
+            dist/sidm_1.1.9_amd64.deb
+            dist/sidm_1.1.9_linux_x64.tar.gz
+            dist/sidm-extension-v1.1.9.zip
+
+  publish-release:
+    name: Publish Multi-Platform GitHub Release
+    needs: [build-windows, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Download Windows Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-assets
+          path: dist-release
+
+      - name: Download Linux Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-assets
+          path: dist-release
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        if: github.ref == 'refs/heads/main'
+        with:
+          tag_name: v1.1.9
+          name: "⚡ SIDM v1.1.9 — Bulletproof Windows Audio+Video Merge Fix"
+          body: |
+            ## ⚡ SIDM - Smart Internet Download Manager (v1.1.9)
+
+            ### 🎬 Major Fix: 100% Guaranteed Audio + Video Merging on Windows
+            - **Removed invalid & broken `yt-dlp` flags**:
+              - Removed invalid `--compat-options no-youtube-unavailable-subtitles` flag (caused `yt-dlp` exit code 2).
+              - Removed broken `--extractor-args youtube:player_client=android,ios,web` override (which triggered YouTube SABR missing-URL skips and left only storyboard images).
+            - **Isolated Per-Download Work Directory (`WorkDirGuard`)**:
+              - `yt-dlp` now downloads strictly inside a temporary `.sidm_work_<id>` directory — **separate unmerged video/audio files can NEVER pollute your Downloads folder**.
+            - **Mandatory `ffprobe` + `ffmpeg` Verification & Guaranteed Muxer**:
+              - Inspects every downloaded file with bundled `ffprobe.exe` (handles YouTube, Facebook `.mp4+.mp4`, TikTok, Instagram, Vimeo, Reddit, HLS/DASH).
+              - Prefers Windows-native **H.264 (`avc1`) + AAC (`m4a`)** for instant playback in Windows Media Player, Movies & TV, Premiere Pro, and DaVinci Resolve.
+              - If separate video & audio files are ever left unmerged, `ffmpeg.exe` automatically merges them into a single `.mp4` with AAC audio (with automatic H.264 transcode fallback if the codec isn't MP4-copyable).
+              - If a merged file uses `.mkv`/`.webm` or Opus audio (silent in Windows Media Player), automatically remuxes to MP4 + AAC.
+              - Retries final file move with backoff to avoid Windows Defender sharing-violation locks, and uses collision-safe filenames.
+            - **Diagnostics & Persistent Logging on Windows**:
+              - Added `/api/system/diagnostics`, FFmpeg status & version indicator in the Web Dashboard sidebar, error messages on failed task cards, and persistent logging to `%APPDATA%\SIDM\sidm.log`.
+            - **Verified on Real Windows CI**:
+              - Automated Windows `cargo test` suite verifies real `ffmpeg.exe` + `ffprobe.exe` merging for YouTube, Facebook, and MKV/Opus scenarios before publishing.
+
+            ---
+
+            ### 📥 Downloads:
+
+            #### 🪟 Windows (Windows 10 / 11):
+            - **`SIDM_v1.1.9_Setup.exe`** — **Recommended for Windows users**. Single-click installer with automatic browser integration and bundled static FFmpeg & FFprobe.
+            - **`SIDM_v1.1.9_Portable_Windows_x64.zip`** — Standalone portable archive (no installation required).
+
+            #### 🐧 Linux (Zorin OS / Ubuntu / Debian / Linux Mint):
+            - **`sidm_1.1.9_amd64.deb`** — **Recommended for Zorin OS / Debian / Ubuntu users**. Double-click or `sudo dpkg -i sidm_1.1.9_amd64.deb`.
+            - **`sidm_1.1.9_linux_x64.tar.gz`** — Standalone Linux x64 portable archive.
+            - **`sidm-extension-v1.1.9.zip`** — Standalone extension package for Chrome, Edge, and Brave.
+          draft: false
+          prerelease: false
+          files: |
+            dist-release/*
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
